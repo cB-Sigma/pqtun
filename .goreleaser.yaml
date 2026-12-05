@@ -1,0 +1,141 @@
+version: 2
+
+project_name: pqtun
+
+before:
+  hooks:
+    - go mod tidy
+    - go test ./...
+
+builds:
+  - main: ./cmd/pqtun
+    binary: pqtun
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    goos: [linux, darwin, windows, freebsd]
+    goarch: [amd64, arm64, arm, "386", mips, mipsle, mips64, mips64le, riscv64]
+    goarm: ["6", "7"]
+    # Routers and gateways often have no FPU.
+    gomips: [softfloat]
+    ignore:
+      - { goos: darwin, goarch: "386" }
+      - { goos: darwin, goarch: arm }
+      - { goos: windows, goarch: arm }
+      - { goos: windows, goarch: "386" }
+      - { goos: freebsd, goarch: arm }
+      - { goos: freebsd, goarch: "386" }
+      - { goos: darwin, goarch: mips }
+      - { goos: darwin, goarch: mipsle }
+      - { goos: darwin, goarch: mips64 }
+      - { goos: darwin, goarch: mips64le }
+      - { goos: darwin, goarch: riscv64 }
+      - { goos: windows, goarch: mips }
+      - { goos: windows, goarch: mipsle }
+      - { goos: windows, goarch: mips64 }
+      - { goos: windows, goarch: mips64le }
+      - { goos: windows, goarch: riscv64 }
+      - { goos: freebsd, goarch: mips }
+      - { goos: freebsd, goarch: mipsle }
+      - { goos: freebsd, goarch: mips64 }
+      - { goos: freebsd, goarch: mips64le }
+      - { goos: freebsd, goarch: riscv64 }
+
+archives:
+  - # No version in the name, so .../releases/latest/download/<name> always works.
+    name_template: >-
+      {{ .ProjectName }}_{{ .Os }}_{{ .Arch }}{{ with .Arm }}v{{ . }}{{ end }}{{ with .Mips }}_{{ . }}{{ end }}
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - README.md
+      - packaging/*
+
+checksum:
+  name_template: checksums.txt
+
+sboms:
+  - artifacts: archive
+
+signs:
+  # Keyless signing through GitHub Actions' OIDC identity.
+  - cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args: ["sign-blob", "--bundle=${signature}", "${artifact}", "--yes"]
+    artifacts: checksum
+
+nfpms:
+  - package_name: pqtun
+    homepage: https://github.com/cB-Sigma/pqtun
+    maintainer: "[cB]-Sigma <sigma@codebuckets.in>"
+    description: Post-quantum encryption for any TCP connection.
+    license: Apache-2.0
+    formats: [deb, rpm, apk]
+    bindir: /usr/bin
+    contents:
+      - src: packaging/pqtun@.service
+        dst: /usr/lib/systemd/system/pqtun@.service
+      - src: packaging/example.env
+        dst: /etc/pqtun/example.env
+        type: config|noreplace
+      - dst: /etc/pqtun
+        type: dir
+        file_info:
+          mode: 0755
+
+dockers:
+  - image_templates: ["ghcr.io/cb-sigma/pqtun:{{ .Version }}-amd64"]
+    use: buildx
+    goarch: amd64
+    dockerfile: packaging/Dockerfile
+    build_flag_templates: ["--platform=linux/amd64"]
+  - image_templates: ["ghcr.io/cb-sigma/pqtun:{{ .Version }}-arm64"]
+    use: buildx
+    goarch: arm64
+    dockerfile: packaging/Dockerfile
+    build_flag_templates: ["--platform=linux/arm64"]
+  - image_templates: ["ghcr.io/cb-sigma/pqtun:{{ .Version }}-armv7"]
+    use: buildx
+    goarch: arm
+    goarm: "7"
+    dockerfile: packaging/Dockerfile
+    build_flag_templates: ["--platform=linux/arm/v7"]
+
+docker_manifests:
+  - name_template: "ghcr.io/cb-sigma/pqtun:{{ .Version }}"
+    image_templates: &images
+      - "ghcr.io/cb-sigma/pqtun:{{ .Version }}-amd64"
+      - "ghcr.io/cb-sigma/pqtun:{{ .Version }}-arm64"
+      - "ghcr.io/cb-sigma/pqtun:{{ .Version }}-armv7"
+  - name_template: "ghcr.io/cb-sigma/pqtun:latest"
+    image_templates: *images
+    skip_push: auto
+
+docker_signs:
+  - cmd: cosign
+    args: ["sign", "${artifact}@${digest}", "--yes"]
+    artifacts: manifests
+
+release:
+  prerelease: auto
+  footer: |
+    **Verify before you trust.** Every file is in `checksums.txt`, signed keylessly by this repository's release workflow:
+
+    ```sh
+    cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
+      --certificate-identity-regexp '^https://github.com/cB-Sigma/pqtun/' \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com
+    sha256sum --ignore-missing -c checksums.txt
+    gh attestation verify pqtun_linux_amd64.tar.gz --repo cB-Sigma/pqtun
+    ```
+
+changelog:
+  use: github
+  filters:
+    exclude: ["^docs:", "^test:", "^ci:"]
