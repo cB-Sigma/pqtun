@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync"
-	"time"
 )
 
 // Peers is a set of allowed fingerprints, each with an optional name for logs.
@@ -38,16 +36,16 @@ func ParsePeers(data []byte) (Peers, error) {
 	return peers, sc.Err()
 }
 
-// PeersFile is a peers file read again whenever it changes, so peers can be
-// added or removed without a restart. New connections see the change;
+// PeersFile is a peers file read again for every connection, so peers can
+// be added or removed without a restart. New connections see the change;
 // connections already open are not dropped.
+//
+// It fails closed: if the file is missing, unreadable or does not parse, no
+// peer is allowed until it is fixed. (A file of a few lines costs little to
+// read; comparing modification times instead would miss edits that keep the
+// time and the size, and every fingerprint has the same length.)
 type PeersFile struct {
 	path string
-
-	mu      sync.Mutex
-	modTime time.Time
-	size    int64
-	peers   Peers
 }
 
 // OpenPeersFile reads path once and fails if it is missing or malformed.
@@ -59,26 +57,15 @@ func OpenPeersFile(path string) (*PeersFile, error) {
 	return pf, nil
 }
 
-// Peers returns the current set. If the file changed and no longer parses,
-// the error is returned and the last good set is kept for the next call.
+// Peers reads and parses the file. On any error it returns no peers.
 func (pf *PeersFile) Peers() (Peers, error) {
-	pf.mu.Lock()
-	defer pf.mu.Unlock()
-	st, err := os.Stat(pf.path)
-	if err != nil {
-		return pf.peers, err
-	}
-	if pf.peers != nil && st.ModTime().Equal(pf.modTime) && st.Size() == pf.size {
-		return pf.peers, nil
-	}
 	data, err := os.ReadFile(pf.path)
 	if err != nil {
-		return pf.peers, err
+		return Peers{}, err
 	}
 	peers, err := ParsePeers(data)
 	if err != nil {
-		return pf.peers, fmt.Errorf("%s: %w", pf.path, err)
+		return Peers{}, fmt.Errorf("%s: %w", pf.path, err)
 	}
-	pf.peers, pf.modTime, pf.size = peers, st.ModTime(), st.Size()
 	return peers, nil
 }

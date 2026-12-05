@@ -1,0 +1,27 @@
+# The server end: pqtun in front of an application that can't be changed.
+#
+#   mkdir -p pqtun
+#   docker run --rm -v "$PWD/pqtun:/k" -w /k --user "$(id -u)" ghcr.io/cb-sigma/pqtun:0.1.0 keygen -o server.key
+#   sudo chown 65532 pqtun/server.key        # the image runs as uid 65532
+#   echo "pq1...  device-17" > pqtun/peers.txt
+#   docker compose -f server.yaml up -d
+services:
+  app:
+    image: eclipse-mosquitto:2            # stands in for the legacy application
+    command: mosquitto -c /mosquitto-no-auth.conf
+    # No published ports: only pqtun can reach it.
+
+  pqtun:
+    image: ghcr.io/cb-sigma/pqtun:0.1.0
+    command: server -listen :9443 -to app:1883 -peers /etc/pqtun/peers.txt
+    environment:
+      PQTUN_KEY: /etc/pqtun/server.key
+    volumes:
+      - ./pqtun:/etc/pqtun:ro             # server.key and peers.txt; edits to peers.txt apply without a restart
+    ports:
+      - "9443:9443"                       # the only port open to the network
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    depends_on: [app]

@@ -1,0 +1,54 @@
+# The client end in Kubernetes: an application in the cluster that must reach
+# a server outside it. The application connects to localhost:1883; pqtun, as a
+# sidecar in the same pod, carries the connection to the remote server.
+#
+#   pqtun keygen -o client.key            # give the printed fingerprint to the server's operator
+#   kubectl create secret generic pqtun-client-key --from-file=pqtun.key=client.key
+#   kubectl apply -f client.yaml          # after setting the server address and pin below
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: collector
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: collector }
+  template:
+    metadata:
+      labels: { app: collector }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: eclipse-mosquitto:2      # stands in for the application; it talks to 127.0.0.1:1883
+          command: [sh, -c, 'while true; do mosquitto_pub -h 127.0.0.1 -p 1883 -t test -m "hello over pqtun"; sleep 30; done']
+          securityContext: { runAsUser: 1883 }
+        - name: pqtun
+          image: ghcr.io/cb-sigma/pqtun:0.1.0
+          args:
+            - client
+            - -listen
+            - "127.0.0.1:1883"            # localhost only: nothing outside the pod reaches the plain side
+            - -to
+            - "server.example:9443"
+            - -pin
+            - "pq1uqhna675eplgbhqveliymwfjarrwieekms3rh4ctiekmjcxgax3q"   # the server's fingerprint
+          env:
+            - { name: PQTUN_KEY, value: /etc/pqtun/key/pqtun.key }
+          volumeMounts:
+            - { name: key, mountPath: /etc/pqtun/key, readOnly: true }
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+      volumes:
+        - name: key
+          secret: { secretName: pqtun-client-key, defaultMode: 0440 }

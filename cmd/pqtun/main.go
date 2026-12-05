@@ -174,7 +174,8 @@ func server(args []string) error {
 	allowed := func(fp pqtun.Fingerprint) bool {
 		peers, err := pf.Peers()
 		if err != nil {
-			log.Error("peers file unreadable, using the last good copy", "err", err)
+			log.Error("peers file unreadable: refusing every peer until it is fixed", "err", err)
+			return false
 		}
 		_, ok := peers[fp]
 		return ok
@@ -227,9 +228,9 @@ func loadKey(flagPath string) (*pqtun.Identity, error) {
 	}
 	if path == "" {
 		if dir := os.Getenv("CREDENTIALS_DIRECTORY"); dir != "" {
-			if p := filepath.Join(dir, "pqtun.key"); exists(p) {
-				path = p
-			}
+			// Under systemd the key is the credential, or nothing: never
+			// fall back to a file in the working directory.
+			path = filepath.Join(dir, "pqtun.key")
 		}
 	}
 	if path == "" {
@@ -239,12 +240,12 @@ func loadKey(flagPath string) (*pqtun.Identity, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%w (make one with: pqtun keygen -o %s)", err, path)
 	}
+	if err == nil {
+		if st, serr := os.Stat(path); serr == nil && st.Mode().Perm()&0o004 != 0 {
+			fmt.Fprintf(os.Stderr, "pqtun: warning: %s is readable by every user (mode %v); chmod o-r %s\n", path, st.Mode().Perm(), path)
+		}
+	}
 	return id, err
-}
-
-func exists(p string) bool {
-	_, err := os.Stat(p)
-	return err == nil
 }
 
 func signalContext() context.Context {

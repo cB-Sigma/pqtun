@@ -1,0 +1,26 @@
+# The client end: an application that connects to "pqtun:1883" in plain TCP,
+# and pqtun carrying that connection to the server.
+#
+#   mkdir -p pqtun
+#   docker run --rm -v "$PWD/pqtun:/k" -w /k --user "$(id -u)" ghcr.io/cb-sigma/pqtun:0.1.0 keygen -o client.key
+#   sudo chown 65532 pqtun/client.key
+#   SERVER_PIN=pq1... docker compose -f client.yaml up -d
+services:
+  pqtun:
+    image: ghcr.io/cb-sigma/pqtun:0.1.0
+    # Listens on the compose network only (no published port), in plain TCP.
+    command: client -listen :1883 -to server.example:9443 -pin ${SERVER_PIN:?set SERVER_PIN to the server's fingerprint}
+    environment:
+      PQTUN_KEY: /etc/pqtun/client.key
+    volumes:
+      - ./pqtun:/etc/pqtun:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  app:
+    image: eclipse-mosquitto:2
+    # A test client in place of the real application: publishes through the tunnel.
+    command: mosquitto_pub -h pqtun -p 1883 -t test -m "hello over pqtun"
+    depends_on: [pqtun]

@@ -67,7 +67,7 @@ signs:
   # Keyless signing through GitHub Actions' OIDC identity.
   - cmd: cosign
     signature: "${artifact}.sigstore.json"
-    args: ["sign-blob", "--bundle=${signature}", "${artifact}", "--yes"]
+    args: ["sign-blob", "--new-bundle-format", "--bundle=${signature}", "${artifact}", "--yes"]
     artifacts: checksum
 
 nfpms:
@@ -78,6 +78,8 @@ nfpms:
     license: Apache-2.0
     formats: [deb, rpm, apk]
     bindir: /usr/bin
+    scripts:
+      postinstall: packaging/postinstall.sh
     contents:
       - src: packaging/pqtun@.service
         dst: /usr/lib/systemd/system/pqtun@.service
@@ -129,8 +131,9 @@ release:
 
     ```sh
     cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
-      --certificate-identity-regexp '^https://github.com/cB-Sigma/pqtun/' \
-      --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      --certificate-identity-regexp '^https://github\.com/cB-Sigma/pqtun/\.github/workflows/release\.yml@refs/tags/v' \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+      --certificate-github-workflow-repository cB-Sigma/pqtun --certificate-github-workflow-trigger push
     sha256sum --ignore-missing -c checksums.txt
     gh attestation verify pqtun_linux_amd64.tar.gz --repo cB-Sigma/pqtun
     ```

@@ -22,29 +22,41 @@ var KeyExchanges = []tls.CurveID{
 // check is there so that a mistake fails closed.
 var ErrNotPostQuantum = errors.New("pqtun: key exchange is not post-quantum")
 
-// peerCheck returns a VerifyConnection function that requires a post-quantum
-// key exchange and a peer whose ML-DSA-65 key is allowed by allowed.
-// It records the peer's fingerprint in *seen.
-func peerCheck(allowed func(Fingerprint) bool, seen *Fingerprint) func(tls.ConnectionState) error {
-	return func(cs tls.ConnectionState) error {
-		if cs.Version != tls.VersionTLS13 || !slices.Contains(KeyExchanges, cs.CurveID) {
-			return fmt.Errorf("%w: %v", ErrNotPostQuantum, cs.CurveID)
-		}
-		if len(cs.PeerCertificates) == 0 {
-			return errors.New("pqtun: peer sent no key")
-		}
-		leaf := cs.PeerCertificates[0]
-		pub, ok := leaf.PublicKey.(*mldsa.PublicKey)
-		if !ok || pub.Parameters() != mldsa.MLDSA65() {
-			return fmt.Errorf("pqtun: peer key is %v, not ML-DSA-65", leaf.PublicKeyAlgorithm)
-		}
-		fp := FingerprintOf(leaf.RawSubjectPublicKeyInfo)
-		*seen = fp
-		if !allowed(fp) {
-			return fmt.Errorf("pqtun: peer %s is not allowed", fp)
-		}
-		return nil
+// peerCheck is the VerifyConnection function of both ends: it requires a
+// post-quantum key exchange and an ML-DSA-65 peer key.
+//
+// It does not decide whether the peer is allowed. crypto/tls calls
+// VerifyConnection before it checks the peer's handshake signature, so an
+// allowlist check here would let anyone holding only a public key learn
+// whether that key is allowed (different alerts) and would put an unproven
+// fingerprint in the logs. The allowlist is checked by peerOf after the
+// handshake has completed, when the peer has proven it holds the key.
+func peerCheck(cs tls.ConnectionState) error {
+	if cs.Version != tls.VersionTLS13 || !slices.Contains(KeyExchanges, cs.CurveID) {
+		return fmt.Errorf("%w: %v", ErrNotPostQuantum, cs.CurveID)
 	}
+	if len(cs.PeerCertificates) == 0 {
+		return errors.New("pqtun: peer sent no key")
+	}
+	leaf := cs.PeerCertificates[0]
+	pub, ok := leaf.PublicKey.(*mldsa.PublicKey)
+	if !ok || pub.Parameters() != mldsa.MLDSA65() {
+		return fmt.Errorf("pqtun: peer key is %v, not ML-DSA-65", leaf.PublicKeyAlgorithm)
+	}
+	return nil
+}
+
+// peerOf returns the fingerprint of a completed handshake's peer, checked
+// again as peerCheck checked it, so that this never depends on
+// VerifyConnection having run.
+func peerOf(cs tls.ConnectionState) (Fingerprint, error) {
+	if !cs.HandshakeComplete {
+		return "", errors.New("pqtun: handshake not complete")
+	}
+	if err := peerCheck(cs); err != nil {
+		return "", err
+	}
+	return FingerprintOf(cs.PeerCertificates[0].RawSubjectPublicKeyInfo), nil
 }
 
 func baseConfig(id *Identity) *tls.Config {
@@ -53,27 +65,27 @@ func baseConfig(id *Identity) *tls.Config {
 		MaxVersion:       tls.VersionTLS13,
 		CurvePreferences: KeyExchanges,
 		Certificates:     []tls.Certificate{id.cert},
-		// The peer is checked by its pinned key in VerifyConnection, not by
-		// a certificate authority. crypto/tls still verifies the handshake
-		// signature (CertificateVerify) against that key.
+		// The peer is checked by its pinned key (peerCheck, then the
+		// allowlist after the handshake), not by a certificate authority.
+		// crypto/tls verifies the handshake signature (CertificateVerify)
+		// against the peer's leaf key.
 		InsecureSkipVerify:     true,
 		SessionTicketsDisabled: true,
 		NextProtos:             []string{"pqtun/1"},
 	}
 }
 
-// serverConfig is per connection, so that the peer seen can be reported.
-func serverConfig(id *Identity, allowed func(Fingerprint) bool, seen *Fingerprint) *tls.Config {
+func serverConfig(id *Identity) *tls.Config {
 	c := baseConfig(id)
 	c.ClientAuth = tls.RequireAnyClientCert
-	c.VerifyConnection = peerCheck(allowed, seen)
+	c.VerifyConnection = peerCheck
 	return c
 }
 
-func clientConfig(id *Identity, allowed func(Fingerprint) bool, seen *Fingerprint) *tls.Config {
+func clientConfig(id *Identity) *tls.Config {
 	c := baseConfig(id)
 	c.ServerName = "pqtun"
-	c.VerifyConnection = peerCheck(allowed, seen)
+	c.VerifyConnection = peerCheck
 	return c
 }
 

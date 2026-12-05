@@ -48,6 +48,11 @@ func ParseFingerprint(s string) (Fingerprint, error) {
 	if err != nil || len(raw) != sha256.Size {
 		return "", fmt.Errorf("fingerprint %q: not a pqtun fingerprint", s)
 	}
+	// Base32 ignores the spare bits of the last character, so several
+	// spellings decode alike. Only the one pqtun prints can ever match.
+	if fp := fingerprintPrefix + strings.ToLower(b32.EncodeToString(raw)); fp != s {
+		return "", fmt.Errorf("fingerprint %q: not a pqtun fingerprint (did you mean %s?)", s, fp)
+	}
 	return Fingerprint(s), nil
 }
 

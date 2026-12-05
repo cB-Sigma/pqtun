@@ -18,6 +18,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -76,13 +78,25 @@ func echo(t *testing.T) string {
 }
 
 func logger(t *testing.T) *slog.Logger {
-	return slog.New(slog.NewTextHandler(testWriter{t}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	w := &testWriter{t: t}
+	t.Cleanup(func() { w.mu.Lock(); w.done = true; w.mu.Unlock() })
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
-type testWriter struct{ t *testing.T }
+// testWriter logs through t until the test's cleanup, after which servers
+// still winding down write nowhere (t.Log after a test ends panics).
+type testWriter struct {
+	t    *testing.T
+	mu   sync.Mutex
+	done bool
+}
 
-func (w testWriter) Write(p []byte) (int, error) {
-	w.t.Log(strings.TrimSpace(string(p)))
+func (w *testWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.done {
+		w.t.Log(strings.TrimSpace(string(p)))
+	}
 	return len(p), nil
 }
 
@@ -255,7 +269,15 @@ func TestKeyFile(t *testing.T) {
 func TestPeersFile(t *testing.T) {
 	a, b := newID(t), newID(t)
 	path := filepath.Join(t.TempDir(), "peers")
-	os.WriteFile(path, []byte("# peers\n"+string(a.Fingerprint)+"  gateway 1  # pump house\n\n"), 0o644)
+	write := func(content string, mtime time.Time) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		os.Chtimes(path, mtime, mtime)
+	}
+	fixed := time.Now().Add(-time.Hour)
+	write("# peers\n"+string(a.Fingerprint)+"  gateway 1  # pump house\n\n", fixed)
 	pf, err := OpenPeersFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -264,23 +286,150 @@ func TestPeersFile(t *testing.T) {
 	if peers[a.Fingerprint] != "gateway 1" || len(peers) != 1 {
 		t.Fatalf("peers = %v", peers)
 	}
-	// Changed: picked up without reopening.
-	os.WriteFile(path, []byte(string(b.Fingerprint)+"\n"), 0o644)
-	os.Chtimes(path, time.Now().Add(time.Minute), time.Now().Add(time.Minute))
-	if peers, _ = pf.Peers(); len(peers) != 1 || peers[b.Fingerprint] != "" {
-		t.Fatalf("after change: %v", peers)
+
+	// Replaced by another peer, same size, same modification time (cp -p,
+	// rsync -a): the change must still be seen.
+	write("# peers\n"+string(b.Fingerprint)+"  gateway 1  # pump house\n\n", fixed)
+	peers, _ = pf.Peers()
+	if _, ok := peers[a.Fingerprint]; ok {
+		t.Error("a removed peer is still allowed after a same-size, same-mtime edit")
 	}
 	if _, ok := peers[b.Fingerprint]; !ok {
-		t.Fatal("new peer not seen")
+		t.Error("new peer not seen")
 	}
-	// Broken: the last good set stays, with an error.
-	os.WriteFile(path, []byte("not a fingerprint\n"), 0o644)
-	os.Chtimes(path, time.Now().Add(2*time.Minute), time.Now().Add(2*time.Minute))
-	peers, err = pf.Peers()
-	if err == nil {
-		t.Error("broken peers file: no error")
+
+	// Broken, then deleted: fail closed.
+	write("not a fingerprint\n", time.Now())
+	if peers, err = pf.Peers(); err == nil || len(peers) != 0 {
+		t.Errorf("broken peers file: %v, %v; want no peers and an error", peers, err)
 	}
-	if _, ok := peers[b.Fingerprint]; !ok {
-		t.Error("broken peers file: last good set lost")
+	os.Remove(path)
+	if peers, err = pf.Peers(); err == nil || len(peers) != 0 {
+		t.Errorf("deleted peers file: %v, %v; want no peers and an error", peers, err)
+	}
+}
+
+func TestFingerprintCanonical(t *testing.T) {
+	// 256 bits in base32 leave one data bit and four spare bits in the last
+	// character, so it is always 'a' or 'q' (two different fingerprints).
+	// The other 30 spellings decode to one of them and must be refused.
+	fp := string(newID(t).Fingerprint)
+	var accepted []string
+	for _, c := range "abcdefghijklmnopqrstuvwxyz234567" {
+		alt := fp[:len(fp)-1] + string(c)
+		if _, err := ParseFingerprint(alt); err == nil {
+			accepted = append(accepted, string(c))
+		}
+	}
+	if strings.Join(accepted, "") != "aq" {
+		t.Errorf("last characters accepted: %v, want [a q]", accepted)
+	}
+}
+
+// Accept errors other than a closed listener (EMFILE and the like) must not
+// stop the server.
+func TestAcceptErrorsDoNotStop(t *testing.T) {
+	ln := &flakyListener{Listener: listen(t), fails: 5}
+	srvID, cliID := newID(t), newID(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := &Server{Identity: srvID, Allowed: only(cliID.Fingerprint), Target: echo(t), Logger: logger(t)}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx, ln) }()
+
+	cln := listen(t)
+	cli := &Client{Identity: cliID, Allowed: only(srvID.Fingerprint), Remote: ln.Addr().String(), Logger: logger(t)}
+	go cli.Serve(ctx, cln)
+	got, err := roundTrip(t, cln.Addr().String(), []byte("still here"))
+	if err != nil || string(got) != "still here" {
+		t.Fatalf("after accept errors: %q, %v", got, err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("Serve returned %v after cancel, want nil", err)
+	}
+}
+
+type flakyListener struct {
+	net.Listener
+	fails int
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.fails > 0 {
+		l.fails--
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.EMFILE)}
+	}
+	return l.Listener.Accept()
+}
+
+// A tunnel cut short on the encrypted side must reach the application as a
+// reset, not as a clean end of stream.
+func TestTruncationIsNotCleanEOF(t *testing.T) {
+	srvID, cliID := newID(t), newID(t)
+	app := listen(t)
+	defer app.Close()
+	readErr := make(chan error, 1)
+	go func() {
+		c, err := app.Accept()
+		if err != nil {
+			readErr <- err
+			return
+		}
+		_, err = io.ReadAll(c)
+		readErr <- err
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sln := listen(t)
+	srv := &Server{Identity: srvID, Allowed: only(cliID.Fingerprint), Target: app.Addr().String(), Logger: logger(t)}
+	go srv.Serve(ctx, sln)
+
+	raw, err := net.Dial("tcp", sln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := tls.Client(raw, clientConfig(cliID))
+	if err := conn.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	conn.Write([]byte("partial"))
+	time.Sleep(100 * time.Millisecond)
+	raw.Close() // no close_notify
+
+	select {
+	case err := <-readErr:
+		if err == nil {
+			t.Fatal("the application saw a clean end of stream after the tunnel was cut")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the application never saw the tunnel end")
+	}
+}
+
+// Handshakes beyond MaxHandshakes are closed at once instead of queuing.
+func TestMaxHandshakes(t *testing.T) {
+	srvID := newID(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sln := listen(t)
+	srv := &Server{Identity: srvID, Allowed: func(Fingerprint) bool { return true }, Target: echo(t), MaxHandshakes: 2, Logger: logger(t)}
+	go srv.Serve(ctx, sln)
+	// Two silent connections hold both slots.
+	for range 2 {
+		c, err := net.Dial("tcp", sln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+	}
+	time.Sleep(100 * time.Millisecond)
+	c, err := net.Dial("tcp", sln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("third connection: %v, want it closed at once", err)
 	}
 }

@@ -1,0 +1,72 @@
+# The server end in Kubernetes: pqtun as a sidecar in the application's pod.
+# The application listens on localhost only; the Service exposes pqtun's 9443.
+#
+#   pqtun keygen -o server.key
+#   kubectl create secret generic pqtun-key --from-file=pqtun.key=server.key
+#   kubectl apply -f server.yaml
+#   # then edit the pqtun-peers ConfigMap to add clients; pqtun picks it up
+#   # without a restart once the kubelet has updated the volume (up to a minute or so)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pqtun-peers
+data:
+  peers.txt: |
+    # fingerprint                                            name
+    # pq1rul7luv5kwgni2tgtnfufwmkxel4pc5sxfqoair4iuirscc4w62q  device-17
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: legacy-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: legacy-app }
+  template:
+    metadata:
+      labels: { app: legacy-app }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532                    # lets uid 65532 read the key (mode 0440 below)
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: eclipse-mosquitto:2      # stands in for the legacy application, on 127.0.0.1:1883
+          securityContext: { runAsUser: 1883 }
+        - name: pqtun
+          image: ghcr.io/cb-sigma/pqtun:0.1.0
+          args: [server, -listen, ":9443", -to, "127.0.0.1:1883", -peers, /etc/pqtun/peers/peers.txt]
+          env:
+            - { name: PQTUN_KEY, value: /etc/pqtun/key/pqtun.key }
+          ports:
+            - { name: pqtun, containerPort: 9443 }
+          volumeMounts:
+            - { name: key, mountPath: /etc/pqtun/key, readOnly: true }
+            # Mount the directory, not a subPath: subPath mounts never see ConfigMap updates.
+            - { name: peers, mountPath: /etc/pqtun/peers, readOnly: true }
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+      volumes:
+        - name: key
+          secret: { secretName: pqtun-key, defaultMode: 0440 }
+        - name: peers
+          configMap: { name: pqtun-peers }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: legacy-app-pqtun
+spec:
+  type: LoadBalancer                      # or NodePort, or behind a TCP (not HTTP) ingress
+  selector: { app: legacy-app }
+  ports:
+    - { name: pqtun, port: 9443, targetPort: pqtun }

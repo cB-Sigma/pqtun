@@ -81,11 +81,12 @@ level=INFO msg="tunnel closed" … sent=6 received=22 duration=101ms
 
 | How | Command | For |
 |---|---|---|
-| Script | `curl -fsSL https://raw.githubusercontent.com/cB-Sigma/pqtun/main/install.sh \| sh` | Linux, macOS, FreeBSD. Checks the checksum, and the signature too if `cosign` is installed. `PQTUN_VERSION` and `PQTUN_INSTALL_DIR` change what and where |
+| Script | `curl -fsSL https://raw.githubusercontent.com/cB-Sigma/pqtun/main/install.sh \| sh` | Linux, macOS, FreeBSD. Checks the checksum, and who built the release with `cosign` or `gh` if either is installed (`PQTUN_REQUIRE_SIGNATURE=1` makes that compulsory). `PQTUN_VERSION` and `PQTUN_INSTALL_DIR` change what and where |
 | Download | [Releases](https://github.com/cB-Sigma/pqtun/releases): one static binary per platform | Devices and machines without internet access: copy one file |
 | Debian, Ubuntu | `sudo apt install ./pqtun_*.deb` | Servers, with a systemd unit ([below](#systemd)) |
-| RHEL, Fedora, Alpine | `.rpm` and `.apk` on the release page | The same |
-| Docker | `ghcr.io/cb-sigma/pqtun` (amd64, arm64, armv7) | A sidecar next to a container ([below](#docker)) |
+| RHEL, Fedora | `.rpm` on the release page | The same |
+| Alpine | `.apk` on the release page | The binary; the service file is for systemd, not OpenRC |
+| Docker | `ghcr.io/cb-sigma/pqtun` (amd64, arm64, armv7) | A sidecar in Docker Compose or Kubernetes ([below](#docker-compose)) |
 | Go | `go install github.com/cB-Sigma/pqtun/cmd/pqtun@latest` | Go 1.27 or later |
 
 Builds: Linux on amd64, arm64, armv6, armv7, 386, mips, mipsle, mips64,
@@ -96,14 +97,25 @@ Nothing needs OpenSSL or any other library.
 ### Verify a release
 
 The release workflow signs `checksums.txt` keylessly with cosign and
-records build provenance on GitHub:
+records build provenance on GitHub. Check that a release was built by that
+workflow, run by a pushed `v*` tag in this repository, and by nothing else:
 
 ```sh
 cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
-  --certificate-identity-regexp '^https://github.com/cB-Sigma/pqtun/' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+  --certificate-identity-regexp '^https://github\.com/cB-Sigma/pqtun/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-repository cB-Sigma/pqtun --certificate-github-workflow-trigger push
 sha256sum --ignore-missing -c checksums.txt
-gh attestation verify pqtun_linux_amd64.tar.gz --repo cB-Sigma/pqtun
+gh attestation verify pqtun_linux_amd64.tar.gz --repo cB-Sigma/pqtun \
+  --signer-workflow cB-Sigma/pqtun/.github/workflows/release.yml
+```
+
+Images are signed the same way:
+
+```sh
+cosign verify ghcr.io/cb-sigma/pqtun:0.1.0 \
+  --certificate-identity-regexp '^https://github\.com/cB-Sigma/pqtun/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
 ## Running it
@@ -134,10 +146,11 @@ pq1rul7luv5kwgni2tgtnfufwmkxel4pc5sxfqoair4iuirscc4w62q  device-17     # pump ho
 pq1i4qlskpprvqncsvyjotwijkl6d7vfptw7nulbfppvfawi3icddfq  device-18
 ```
 
-The server reads it again when it changes, so peers are added and removed
-without a restart. Removing a peer stops its new connections; open ones
-carry on. If the file is changed into something that doesn't parse, the
-last good copy stays in use and the error is logged.
+The server reads it for every new connection, so peers are added and
+removed without a restart. Removing a peer stops its new connections; open
+ones carry on (restart pqtun to cut them). The file fails closed: while it
+is missing, unreadable or malformed, every peer is refused and the error is
+logged.
 
 A client can be given several `-pin`s, for example while a server's key is
 being replaced.
@@ -147,30 +160,185 @@ being replaced.
 The `.deb`, `.rpm` and `.apk` packages install `pqtun@.service`. Each
 instance `pqtun@NAME` reads `/etc/pqtun/NAME.env` and the key
 `/etc/pqtun/NAME.key`, and runs as an unprivileged dynamic user with the
-key passed in by systemd:
+key passed in by systemd. The key stays readable by root only; the peers
+file must be readable by everyone (mode 0644), since the service runs as a
+user that exists only while it runs.
 
 ```sh
 sudo pqtun keygen -o /etc/pqtun/mqtt.key
 sudo cp /etc/pqtun/example.env /etc/pqtun/mqtt.env     # set PQTUN_ARGS
+sudo install -m 0644 /dev/null /etc/pqtun/mqtt.peers   # a server's peers, one per line
 sudo systemctl enable --now pqtun@mqtt
 journalctl -u pqtun@mqtt -f
 ```
 
-### Docker
+### Docker Compose
+
+The image is `ghcr.io/cb-sigma/pqtun`: the static binary in an empty
+(`scratch`) image, running as uid 65532. Full files, with a test client:
+[`examples/compose`](examples/compose).
+
+**Server end:** pqtun in front of an application that publishes no port of
+its own.
 
 ```yaml
 services:
-  legacy-app:
-    image: vendor/old-app            # listens on :8080, untouched
+  app:
+    image: eclipse-mosquitto:2            # stands in for the legacy application
+    command: mosquitto -c /mosquitto-no-auth.conf
+    # No published ports: only pqtun can reach it.
+
   pqtun:
-    image: ghcr.io/cb-sigma/pqtun
-    command: server -listen :9443 -to legacy-app:8080 -peers /etc/pqtun/peers.txt
+    image: ghcr.io/cb-sigma/pqtun:0.1.0
+    command: server -listen :9443 -to app:1883 -peers /etc/pqtun/peers.txt
     environment:
-      PQTUN_KEY: /etc/pqtun/pqtun.key
+      PQTUN_KEY: /etc/pqtun/server.key
     volumes:
-      - ./pqtun:/etc/pqtun:ro        # pqtun.key (readable by uid 65532) and peers.txt
-    ports: ["9443:9443"]
+      - ./pqtun:/etc/pqtun:ro             # server.key and peers.txt; edits to peers.txt apply without a restart
+    ports:
+      - "9443:9443"                       # the only port open to the network
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
 ```
+
+Make the key with the image itself, then hand it to uid 65532:
+
+```sh
+mkdir -p pqtun
+docker run --rm -v "$PWD/pqtun:/k" -w /k --user "$(id -u)" ghcr.io/cb-sigma/pqtun:0.1.0 keygen -o server.key
+sudo chown 65532 pqtun/server.key
+echo "pq1...  device-17" > pqtun/peers.txt
+```
+
+**Client end:** other services connect to `pqtun:1883` in plain TCP. That
+port is on the Compose network only and is not published.
+
+```yaml
+services:
+  pqtun:
+    image: ghcr.io/cb-sigma/pqtun:0.1.0
+    command: client -listen :1883 -to server.example:9443 -pin ${SERVER_PIN:?set SERVER_PIN}
+    environment:
+      PQTUN_KEY: /etc/pqtun/client.key
+    volumes:
+      - ./pqtun:/etc/pqtun:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  app:
+    image: your/app                       # configured to connect to pqtun:1883
+    depends_on: [pqtun]
+```
+
+### Kubernetes
+
+pqtun runs as a sidecar in the application's pod. The two containers share
+the pod's network, so the plain side stays on `127.0.0.1` and never leaves
+the pod. Full manifests: [`examples/kubernetes`](examples/kubernetes).
+
+**Server end:** the key comes from a Secret, the peers from a ConfigMap, and
+a Service exposes only pqtun's port.
+
+```sh
+pqtun keygen -o server.key
+kubectl create secret generic pqtun-key --from-file=pqtun.key=server.key
+kubectl apply -f examples/kubernetes/server.yaml
+```
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pqtun-peers
+data:
+  peers.txt: |
+    pq1rul7luv5kwgni2tgtnfufwmkxel4pc5sxfqoair4iuirscc4w62q  device-17
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: legacy-app
+spec:
+  selector:
+    matchLabels: { app: legacy-app }
+  template:
+    metadata:
+      labels: { app: legacy-app }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532                    # lets uid 65532 read the key (mode 0440 below)
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: your/legacy-app          # listening on 127.0.0.1:1883
+        - name: pqtun
+          image: ghcr.io/cb-sigma/pqtun:0.1.0
+          args: [server, -listen, ":9443", -to, "127.0.0.1:1883", -peers, /etc/pqtun/peers/peers.txt]
+          env:
+            - { name: PQTUN_KEY, value: /etc/pqtun/key/pqtun.key }
+          ports:
+            - { name: pqtun, containerPort: 9443 }
+          volumeMounts:
+            - { name: key, mountPath: /etc/pqtun/key, readOnly: true }
+            # Mount the directory, not a subPath: subPath mounts never see ConfigMap updates.
+            - { name: peers, mountPath: /etc/pqtun/peers, readOnly: true }
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+      volumes:
+        - name: key
+          secret: { secretName: pqtun-key, defaultMode: 0440 }
+        - name: peers
+          configMap: { name: pqtun-peers }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: legacy-app-pqtun
+spec:
+  type: LoadBalancer                      # or NodePort, or a TCP (not HTTP) ingress
+  selector: { app: legacy-app }
+  ports:
+    - { name: pqtun, port: 9443, targetPort: pqtun }
+```
+
+To add a client, edit the `pqtun-peers` ConfigMap. pqtun notices once the
+kubelet has refreshed the volume (usually within a minute), with no restart.
+
+**Client end:** an application in the cluster reaching a server outside it.
+The application connects to `127.0.0.1:1883`, and the sidecar carries the
+connection out:
+
+```yaml
+        - name: pqtun
+          image: ghcr.io/cb-sigma/pqtun:0.1.0
+          args:
+            - client
+            - -listen
+            - "127.0.0.1:1883"            # localhost only: nothing outside the pod reaches the plain side
+            - -to
+            - "server.example:9443"
+            - -pin
+            - "pq1uqhna675eplgbhqveliymwfjarrwieekms3rh4ctiekmjcxgax3q"   # the server's fingerprint
+          env:
+            - { name: PQTUN_KEY, value: /etc/pqtun/key/pqtun.key }
+          volumeMounts:
+            - { name: key, mountPath: /etc/pqtun/key, readOnly: true }
+```
+
+The rest (security context, Secret volume, `fsGroup`) is as on the server
+end; see [`examples/kubernetes/client.yaml`](examples/kubernetes/client.yaml).
 
 ### As a Go library
 
@@ -184,8 +352,8 @@ into a Go program. See the [reference](https://pkg.go.dev/github.com/cB-Sigma/pq
 |---|---|---|
 | Transport | TCP in and out, both directions, half-close passed on, many connections at once | UDP (see the table below), Unix sockets, SOCKS or HTTP CONNECT |
 | Key exchange | TLS 1.3 with X25519MLKEM768, SecP256r1MLKEM768 or SecP384r1MLKEM1024; everything else refused, and checked again before any byte is forwarded | Pure ML-KEM without a classical half (Go supports MLKEM1024; pqtun keeps hybrids only) |
-| Authentication | ML-DSA-65 keys on both ends, signing the TLS 1.3 handshake; peers pinned by SHA-256 of the public key; peers file reloaded on change | Hybrid (composite) ML-DSA + Ed25519 signatures, as Go has no composite certificates; revocation lists (remove the line instead) |
-| Operation | Logs per connection with key exchange, key type and peer; text or JSON; systemd unit with hardening; Docker image; shutdown on SIGTERM | Metrics endpoint; limits on connections per peer or in total; config file (flags and env files only); Windows service wrapper |
+| Authentication | ML-DSA-65 keys on both ends, signing the TLS 1.3 handshake; peers pinned by SHA-256 of the public key, checked only after the peer has proven it holds the key; peers file read for every connection, failing closed | Hybrid (composite) ML-DSA + Ed25519 signatures, as Go has no composite certificates; revocation lists (remove the line instead) |
+| Operation | Logs per connection with key exchange, key type and peer; text or JSON; at most 256 handshakes in progress (`MaxHandshakes`), the rest closed at once; a tunnel cut short reaches the application as a reset, never as a clean end; accept errors such as running out of file descriptors are retried, not fatal; systemd unit with hardening; Docker image; shutdown on SIGTERM | Metrics endpoint; limits on open tunnels per peer or in total; idle timeouts; config file (flags and env files only); Windows service wrapper |
 | Releases | Static builds without cgo for 16 platforms; `.deb`, `.rpm`, `.apk`; multi-arch image; cosign signatures, SBOMs, build provenance | Homebrew tap |
 
 ## Choosing a tunnel
@@ -221,7 +389,13 @@ want the tunnel to refuse rather than quietly drop to classical cryptography.
 ## Limits
 
 - **Not audited.** The cryptography is the Go standard library's, but how
-  pqtun uses it has had no outside review.
+  pqtun uses it has had no outside review. Our own review passes and what
+  they found are listed in [SECURITY.md](SECURITY.md).
+- **Anyone can make the server work.** A server signs its side of the
+  handshake before it knows who the client is, as TLS does, so any client can
+  cost it an ML-KEM operation and an ML-DSA signature. At most 256 handshakes
+  run at once; put a firewall or rate limit in front of a server exposed to
+  the internet.
 - **Authentication is ML-DSA only.** The key exchange is hybrid, so a flaw in
   ML-KEM alone doesn't expose traffic. Authentication rests on ML-DSA-65 alone,
   so a break of ML-DSA would let an attacker impersonate a peer in a live
@@ -246,7 +420,9 @@ want the tunnel to refuse rather than quietly drop to classical cryptography.
 ## Fingerprints
 
 A fingerprint is `pq1` followed by the SHA-256 of the key's
-SubjectPublicKeyInfo (DER), in lower-case base32 without padding. The
+SubjectPublicKeyInfo (DER), in lower-case base32 without padding, so its
+last character is always `a` or `q`. Other spellings that would decode to
+the same bytes are refused. The
 self-signed certificate around the key is made afresh at each start; only
 the key is pinned.
 
